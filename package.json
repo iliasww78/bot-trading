@@ -1,0 +1,12 @@
+{
+  "name": "harrv-desafio-server",
+  "version": "1.0.0",
+  "description": "Motor 24/7 HAR-RV Desafio 100 EUR a 1000 EUR",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
