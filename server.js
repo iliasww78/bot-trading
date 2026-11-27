@@ -330,6 +330,61 @@ function stepEngine(price) {
   }
 }
 
+function applyBtcTick(last, chg = 0, high = null, low = null, vol = null) {
+  if (!last || isNaN(last) || last <= 0) return;
+  market.btc.p = last;
+  market.btc.chg = chg;
+  if (high !== null && !isNaN(high)) market.btc.high = high;
+  if (low !== null && !isNaN(low)) market.btc.low = low;
+  if (vol !== null && !isNaN(vol)) market.btc.vol = vol;
+  market.updatedAt = new Date().toISOString();
+  stepEngine(last);
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pollFallbackPrices() {
+  const stale = !market.updatedAt || (Date.now() - Date.parse(market.updatedAt) > 6000);
+  if (!stale) return;
+
+  try {
+    const data = await fetchJsonWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,binancecoin&vs_currencies=usd&include_24hr_change=true');
+    if (data?.bitcoin?.usd) {
+      applyBtcTick(Number(data.bitcoin.usd), Number(data.bitcoin.usd_24h_change || 0));
+    }
+    if (data?.ethereum?.usd) {
+      market.eth.p = Number(data.ethereum.usd);
+      market.eth.chg = Number(data.ethereum.usd_24h_change || 0);
+    }
+    if (data?.solana?.usd) {
+      market.sol.p = Number(data.solana.usd);
+      market.sol.chg = Number(data.solana.usd_24h_change || 0);
+    }
+    if (data?.binancecoin?.usd) {
+      market.bnb.p = Number(data.binancecoin.usd);
+      market.bnb.chg = Number(data.binancecoin.usd_24h_change || 0);
+    }
+    return;
+  } catch (_) {}
+
+  try {
+    const data = await fetchJsonWithTimeout('https://api.coincap.io/v2/assets/bitcoin');
+    const p = Number(data?.data?.priceUsd);
+    const chg = Number(data?.data?.changePercent24Hr || 0);
+    if (p > 0) applyBtcTick(p, chg);
+  } catch (_) {}
+}
+
 function connectBinance() {
   try {
     if (wsClient) {
@@ -345,13 +400,7 @@ function connectBinance() {
         const last = parseFloat(d.c);
         const chg = parseFloat(d.P);
         if (d.s === 'BTCUSDT') {
-          market.btc.p = last;
-          market.btc.chg = chg;
-          market.btc.high = parseFloat(d.h);
-          market.btc.low = parseFloat(d.l);
-          market.btc.vol = parseFloat(d.q);
-          market.updatedAt = new Date().toISOString();
-          stepEngine(last);
+          applyBtcTick(last, chg, parseFloat(d.h), parseFloat(d.l), parseFloat(d.q));
         } else if (d.s === 'ETHUSDT') {
           market.eth.p = last;
           market.eth.chg = chg;
@@ -376,7 +425,9 @@ function connectBinance() {
 }
 
 setInterval(saveDiskState, 15000);
+setInterval(pollFallbackPrices, 4000);
 connectBinance();
+pollFallbackPrices();
 
 const server = http.createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
