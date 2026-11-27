@@ -30,7 +30,7 @@ const DEFAULT_STATE = {
   params: {
     riskPct: 25,
     leverage: 15,
-    thresholdCents: 1.0,
+    thresholdCents: 2.0,
     durationMin: 4
   }
 };
@@ -39,6 +39,7 @@ function normalizeImportedState(rawObj) {
   if (!rawObj || typeof rawObj !== 'object') return null;
   const src = rawObj.state && typeof rawObj.state === 'object' ? rawObj.state : rawObj;
   const base = JSON.parse(JSON.stringify(DEFAULT_STATE));
+  const cleanParams = { ...base.params, ...(src.params || {}) };
   return {
     ...base,
     running: typeof src.running === 'boolean' ? src.running : true,
@@ -55,7 +56,12 @@ function normalizeImportedState(rawObj) {
     position: src.position || null,
     trades: Array.isArray(src.trades) ? src.trades.slice(-300) : [],
     prices: Array.isArray(src.prices) ? src.prices.slice(-300) : [],
-    params: { ...base.params, ...(src.params || {}) }
+    params: {
+      riskPct: Number(cleanParams.riskPct ?? cleanParams.risk) || 25,
+      leverage: Number(cleanParams.leverage ?? cleanParams.lev) || 15,
+      thresholdCents: Number(cleanParams.thresholdCents ?? cleanParams.thresh) || 2.0,
+      durationMin: Number(cleanParams.durationMin ?? cleanParams.dur) || 4
+    }
   };
 }
 
@@ -282,7 +288,7 @@ function closePosition(exitPrice, reason) {
 function stepEngine(price) {
   if (!price || isNaN(price)) return;
   const now = Date.now();
-  if (now - lastTickAt >= 1400 || S.prices.length === 0) {
+  if (now - lastTickAt >= 1200 || S.prices.length === 0) {
     lastTickAt = now;
     S.prices.push({ t: now, p: price });
     if (S.prices.length > 300) S.prices.shift();
@@ -324,7 +330,7 @@ function stepEngine(price) {
   const bestEdge = Math.max(e_up, e_dn);
   const bestDir = e_up >= e_dn ? 'up' : 'down';
   const winProb = bestDir === 'up' ? p_up : p_down;
-  const effectiveThreshold = ((Number(S.params.thresholdCents) || 1.0) / 100) + regimePenalty;
+  const effectiveThreshold = ((Number(S.params.thresholdCents) || 2.0) / 100) + regimePenalty;
   const RR_TARGET = 2.2;
   const lev = Number(S.params.leverage) || 15;
 
@@ -398,11 +404,11 @@ function applyBtcTick(last, chg = 0, high = null, low = null, vol = null) {
   stepEngine(last);
 }
 
-async function fetchJsonWithTimeout(url, timeoutMs = 4500) {
+async function fetchJsonWithTimeout(url, timeoutMs = 2500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } finally {
@@ -411,31 +417,41 @@ async function fetchJsonWithTimeout(url, timeoutMs = 4500) {
 }
 
 async function pollFallbackPrices() {
-  const stale = !market.updatedAt || (Date.now() - Date.parse(market.updatedAt) > 6000);
+  const stale = !market.updatedAt || (Date.now() - Date.parse(market.updatedAt) > 1600);
   if (!stale) return;
 
   try {
-    const data = await fetchJsonWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,binancecoin&vs_currencies=usd&include_24hr_change=true');
-    if (data?.bitcoin?.usd) {
-      applyBtcTick(Number(data.bitcoin.usd), Number(data.bitcoin.usd_24h_change || 0));
+    const syms = encodeURIComponent('["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]');
+    const arr = await fetchJsonWithTimeout(`https://api.binance.com/api/v3/ticker/24hr?symbols=${syms}`, 2200);
+    if (Array.isArray(arr)) {
+      for (const d of arr) {
+        const last = parseFloat(d.lastPrice);
+        const chg = parseFloat(d.priceChangePercent || 0);
+        if (d.symbol === 'BTCUSDT') {
+          applyBtcTick(last, chg, parseFloat(d.highPrice), parseFloat(d.lowPrice), parseFloat(d.quoteVolume));
+        } else if (d.symbol === 'ETHUSDT') {
+          market.eth.p = last; market.eth.chg = chg;
+        } else if (d.symbol === 'SOLUSDT') {
+          market.sol.p = last; market.sol.chg = chg;
+        } else if (d.symbol === 'BNBUSDT') {
+          market.bnb.p = last; market.bnb.chg = chg;
+        }
+      }
+      return;
     }
-    if (data?.ethereum?.usd) {
-      market.eth.p = Number(data.ethereum.usd);
-      market.eth.chg = Number(data.ethereum.usd_24h_change || 0);
-    }
-    if (data?.solana?.usd) {
-      market.sol.p = Number(data.solana.usd);
-      market.sol.chg = Number(data.solana.usd_24h_change || 0);
-    }
-    if (data?.binancecoin?.usd) {
-      market.bnb.p = Number(data.binancecoin.usd);
-      market.bnb.chg = Number(data.binancecoin.usd_24h_change || 0);
-    }
+  } catch (_) {}
+
+  try {
+    const data = await fetchJsonWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,binancecoin&vs_currencies=usd&include_24hr_change=true', 2500);
+    if (data?.bitcoin?.usd) applyBtcTick(Number(data.bitcoin.usd), Number(data.bitcoin.usd_24h_change || 0));
+    if (data?.ethereum?.usd) { market.eth.p = Number(data.ethereum.usd); market.eth.chg = Number(data.ethereum.usd_24h_change || 0); }
+    if (data?.solana?.usd) { market.sol.p = Number(data.solana.usd); market.sol.chg = Number(data.solana.usd_24h_change || 0); }
+    if (data?.binancecoin?.usd) { market.bnb.p = Number(data.binancecoin.usd); market.bnb.chg = Number(data.binancecoin.usd_24h_change || 0); }
     return;
   } catch (_) {}
 
   try {
-    const data = await fetchJsonWithTimeout('https://api.coincap.io/v2/assets/bitcoin');
+    const data = await fetchJsonWithTimeout('https://api.coincap.io/v2/assets/bitcoin', 2500);
     const p = Number(data?.data?.priceUsd);
     const chg = Number(data?.data?.changePercent24Hr || 0);
     if (p > 0) applyBtcTick(p, chg);
@@ -459,30 +475,27 @@ function connectBinance() {
         if (d.s === 'BTCUSDT') {
           applyBtcTick(last, chg, parseFloat(d.h), parseFloat(d.l), parseFloat(d.q));
         } else if (d.s === 'ETHUSDT') {
-          market.eth.p = last;
-          market.eth.chg = chg;
+          market.eth.p = last; market.eth.chg = chg;
         } else if (d.s === 'SOLUSDT') {
-          market.sol.p = last;
-          market.sol.chg = chg;
+          market.sol.p = last; market.sol.chg = chg;
         } else if (d.s === 'BNBUSDT') {
-          market.bnb.p = last;
-          market.bnb.chg = chg;
+          market.bnb.p = last; market.bnb.chg = chg;
         }
       } catch (_) {}
     });
     wsClient.on('close', () => {
       clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(connectBinance, 4000);
+      reconnectTimer = setTimeout(connectBinance, 2500);
     });
     wsClient.on('error', () => {});
   } catch (_) {
     clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectBinance, 4000);
+    reconnectTimer = setTimeout(connectBinance, 2500);
   }
 }
 
-setInterval(saveDiskState, 15000);
-setInterval(pollFallbackPrices, 4000);
+setInterval(saveDiskState, 12000);
+setInterval(pollFallbackPrices, 1500);
 connectBinance();
 pollFallbackPrices();
 
@@ -517,7 +530,13 @@ const server = http.createServer((req, res) => {
         const data = JSON.parse(body || '{}');
         if (typeof data.running === 'boolean') S.running = data.running;
         if (data.params) {
-          S.params = { ...S.params, ...data.params };
+          S.params = {
+            ...S.params,
+            riskPct: Number(data.params.riskPct ?? data.params.risk ?? S.params.riskPct) || S.params.riskPct,
+            leverage: Number(data.params.leverage ?? data.params.lev ?? S.params.leverage) || S.params.leverage,
+            thresholdCents: Number(data.params.thresholdCents ?? data.params.thresh ?? S.params.thresholdCents) || S.params.thresholdCents,
+            durationMin: Number(data.params.durationMin ?? data.params.dur ?? S.params.durationMin) || S.params.durationMin
+          };
         }
         if (data.action === 'reset') {
           S = {
@@ -530,7 +549,9 @@ const server = http.createServer((req, res) => {
           S = seeded;
         }
         if (data.importState && typeof data.importState === 'object') {
+          const prevPrices = S.prices;
           S = normalizeImportedState({ ...S, ...data.importState });
+          if (!S.prices.length && prevPrices.length) S.prices = prevPrices;
         }
         saveDiskState();
         res.writeHead(200, { 'Content-Type': 'application/json' });
