@@ -5,6 +5,11 @@ const WebSocket = require('ws');
 
 const PORT = process.env.PORT || 3000;
 const STATE_FILE = path.join(__dirname, 'estado.json');
+const SEED_FILES = [
+  path.join(__dirname, 'estado-inicial.json'),
+  path.join(__dirname, 'seed.json'),
+  path.join(__dirname, 'backup.json')
+];
 const BINANCE_WS = 'wss://stream.binance.com:9443/stream?streams=btcusdt@ticker/ethusdt@ticker/solusdt@ticker/bnbusdt@ticker';
 
 const DEFAULT_STATE = {
@@ -30,6 +35,70 @@ const DEFAULT_STATE = {
   }
 };
 
+function normalizeImportedState(rawObj) {
+  if (!rawObj || typeof rawObj !== 'object') return null;
+  const src = rawObj.state && typeof rawObj.state === 'object' ? rawObj.state : rawObj;
+  const base = JSON.parse(JSON.stringify(DEFAULT_STATE));
+  return {
+    ...base,
+    running: typeof src.running === 'boolean' ? src.running : true,
+    startBalance: typeof src.startBalance === 'number' ? src.startBalance : 100,
+    balance: typeof src.balance === 'number' ? src.balance : base.balance,
+    targetBalance: typeof src.targetBalance === 'number' ? src.targetBalance : 1000,
+    peakBalance: typeof src.peakBalance === 'number' ? src.peakBalance : (typeof src.balance === 'number' ? src.balance : 100),
+    maxDD: typeof src.maxDD === 'number' ? src.maxDD : 0,
+    pnl: typeof src.pnl === 'number' ? src.pnl : 0,
+    consecLosses: typeof src.consecLosses === 'number' ? src.consecLosses : 0,
+    consecWins: typeof src.consecWins === 'number' ? src.consecWins : 0,
+    cooldownUntil: typeof src.cooldownUntil === 'number' ? src.cooldownUntil : 0,
+    goalReached: Boolean(src.goalReached),
+    position: src.position || null,
+    trades: Array.isArray(src.trades) ? src.trades.slice(-300) : [],
+    prices: Array.isArray(src.prices) ? src.prices.slice(-300) : [],
+    params: { ...base.params, ...(src.params || {}) }
+  };
+}
+
+function loadSeedFromProjectFolder() {
+  for (const filePath of SEED_FILES) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        const normalized = normalizeImportedState(parsed);
+        if (normalized) {
+          console.log('Estado inicial cargado desde archivo del proyecto:', path.basename(filePath));
+          return normalized;
+        }
+      }
+    } catch (e) {
+      console.error('Error leyendo semilla JSON en', filePath, ':', e.message);
+    }
+  }
+  return null;
+}
+
+function loadDiskState() {
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      const normalized = normalizeImportedState(raw);
+      if (normalized) return normalized;
+    }
+  } catch (e) {
+    console.error('Error leyendo estado.json:', e.message);
+  }
+
+  const seed = loadSeedFromProjectFolder();
+  if (seed) {
+    try {
+      fs.writeFileSync(STATE_FILE, JSON.stringify(seed, null, 2));
+    } catch (_) {}
+    return seed;
+  }
+
+  return JSON.parse(JSON.stringify(DEFAULT_STATE));
+}
+
 let S = loadDiskState();
 let lastTickAt = 0;
 let wsClient = null;
@@ -42,18 +111,6 @@ const market = {
   bnb: { p: null, chg: 0 },
   updatedAt: null
 };
-
-function loadDiskState() {
-  try {
-    if (fs.existsSync(STATE_FILE)) {
-      const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-      return { ...DEFAULT_STATE, ...raw, params: { ...DEFAULT_STATE.params, ...(raw.params || {}) } };
-    }
-  } catch (e) {
-    console.error('Error leyendo estado.json:', e.message);
-  }
-  return JSON.parse(JSON.stringify(DEFAULT_STATE));
-}
 
 function saveDiskState() {
   try {
@@ -467,6 +524,13 @@ const server = http.createServer((req, res) => {
             ...JSON.parse(JSON.stringify(DEFAULT_STATE)),
             prices: S.prices
           };
+        } else if (data.action === 'loadSeed') {
+          const seeded = loadSeedFromProjectFolder();
+          if (!seeded) throw new Error('No se encontró estado-inicial.json, seed.json ni backup.json');
+          S = seeded;
+        }
+        if (data.importState && typeof data.importState === 'object') {
+          S = normalizeImportedState({ ...S, ...data.importState });
         }
         saveDiskState();
         res.writeHead(200, { 'Content-Type': 'application/json' });
